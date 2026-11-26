@@ -315,6 +315,81 @@ export const prepareLimitEntryOrders = async (userOption, recommends) => {
 };
 
 /**
+ * 撤掉指定币种的未成交入场限价挂单（P0 市价信号要立刻入场时使用）
+ *
+ * 场景：LS（连续资金流顺势版，P0）是市价入场。若该币种此前挂过其它策略（如 X 币种信号）的
+ * 限价单且一直没成交，旧挂单会一直占着这个币种（交易服务按"今日已交易"跳过），
+ * 导致 LS 的市价信号进不来，错过入场时机。这里先把未成交挂单撤掉，再市价入场。
+ *
+ * 保护：已有同币种持仓（限价单已成交/部分成交）时不撤单也不放行市价，避免重复开仓。
+ *
+ * @param {Object} userOption - 用户交易配置
+ * @param {Array<string>} symbols - 需要市价入场的币种
+ * @returns {Promise<{cancelled: Array<string>, skipped: Array<string>}>} skipped=不可市价入场（已有持仓/撤单失败）
+ */
+export const cancelPendingLimitForMarketEntry = async (userOption, symbols) => {
+    const result = {cancelled: [], skipped: []};
+    if (!Array.isArray(symbols) || symbols.length === 0) return result;
+
+    const exchange = String(userOption.belong || '').toLowerCase();
+    const records = await TradeRecordModel.find({
+        userId: userOption.userId,
+        exchange,
+        symbol: {$in: symbols},
+        orderType: 'limit',
+        status: 'pending',
+    }).lean();
+    if (records.length === 0) return result;
+
+    const adapter = createAdapter(userOption);
+    if (!adapter) return result;
+
+    let ctx = null;
+    try {
+        const res = await adapter.getOpenOrders();
+        ctx = res.ctx;
+    } catch (e) {
+        // 取不到交易所挂单：保守处理，不撤单也不放行市价，避免同一币种两条入场单
+        logger.warn(`${userOption.belong} 获取未成交挂单失败，暂不做市价入场:`, e.message);
+        result.skipped.push(...symbols);
+        return result;
+    }
+
+    // 已有持仓（限价单已成交或部分成交）：不能撤单后重复市价开仓
+    let positionSymbols = new Set();
+    try {
+        const positions = await getUserPositions(userOption);
+        positionSymbols = new Set(
+            positions.filter(pos => Number(pos.size) !== 0).map(pos => normalizeSymbol(pos.symbol))
+        );
+    } catch (e) {
+        logger.warn(`${userOption.belong} 获取持仓失败，暂不做市价入场:`, e.message);
+        result.skipped.push(...symbols);
+        return result;
+    }
+
+    for (const record of records) {
+        const symbolKey = normalizeSymbol(record.symbol);
+        if (positionSymbols.has(symbolKey)) {
+            logger.info(`${record.symbol}（${userOption.belong}）已有持仓，不做市价入场`);
+            result.skipped.push(record.symbol);
+            continue;
+        }
+        try {
+            await adapter.cancelOrder(ctx, record);
+            await TradeRecordModel.updateOne({_id: record._id}, {$set: {status: 'cancelled'}});
+            result.cancelled.push(record.symbol);
+            logger.info(`${record.symbol}（${userOption.belong}）LS 市价入场前撤销未成交限价挂单 ${record.orderId || ''}`);
+        } catch (e) {
+            logger.warn(`${record.symbol}（${userOption.belong}）撤销未成交限价挂单失败，暂不做市价入场:`, e.message);
+            result.skipped.push(record.symbol);
+        }
+    }
+
+    return result;
+};
+
+/**
  * 处理单个用户的限价入场单
  * @param {Object} userOption - 用户交易配置
  * @param {Object} recDirections - 今日推荐方向 {SYMBOL: Set<buy|sell>}

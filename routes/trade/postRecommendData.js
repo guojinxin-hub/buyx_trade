@@ -24,7 +24,11 @@ import {formatResponse} from "../../dataUtils/formatResponse";
 import {apiTrade, getUserPositions} from "../../dataUtils/apiTrade";
 import {executeClosePositions} from "../../dataUtils/closePositions";
 import {getLimitEntryPrice, LIMIT_ORDER_TTL_MS} from "../../dataUtils/limitEntryPrice";
-import {isSameLimitPrice, prepareLimitEntryOrders} from "../../dataUtils/limitEntryManager";
+import {isSameLimitPrice, prepareLimitEntryOrders, cancelPendingLimitForMarketEntry} from "../../dataUtils/limitEntryManager";
+
+// 最高优先级策略（P0）：LS 连续资金流（顺势版），市价入场。
+// 同一币种同时有多条推荐时，只取 LS 这条（市价、及时入场），不看数据库返回顺序。
+const PRIORITY_STRATEGY = 'continuousFundFlowFollow';
 
 // 同一时间只允许一轮下单：定时任务重试 / 手动触发并发时，
 // 两条请求会在本地记录写入前同时通过去重校验，导致同币种重复挂单
@@ -56,9 +60,14 @@ export const postRecommendData = async (req, res) => {
             return formatResponse(res, 200, 0, {}, '暂无推荐数据');
         }
 
+        // 1.5 同币种多条推荐时按优先级取：LS（P0，市价）优先，其余保持原有顺序（sort 稳定）
+        const sortedRecommends = [...todayRecommends].sort((a, b) =>
+            Number(b.strategy === PRIORITY_STRATEGY) - Number(a.strategy === PRIORITY_STRATEGY)
+        );
+
         // 2. 构建币种方向映射表 {symbol: [directions]}
         const symbolDirectionMap = {};
-        todayRecommends.forEach(item => {
+        sortedRecommends.forEach(item => {
             if (!symbolDirectionMap[item.symbol]) {
                 symbolDirectionMap[item.symbol] = [];
             }
@@ -73,8 +82,8 @@ export const postRecommendData = async (req, res) => {
             const uniqueDirections = [...new Set(directions)];
 
             if (uniqueDirections.length === 1) {
-                // 同一方向，加入下单队列
-                const recommend = todayRecommends.find(r => r.symbol === symbol && r.direction === uniqueDirections[0]);
+                // 同一方向，加入下单队列（按优先级顺序取第一条：LS 在市价、其余在后）
+                const recommend = sortedRecommends.find(r => r.symbol === symbol && r.direction === uniqueDirections[0]);
                 filteredRecommends.push(recommend);
             } else {
                 // 不同方向，加入平仓队列
@@ -85,7 +94,7 @@ export const postRecommendData = async (req, res) => {
 
         // 3.5 委托单：engine 已按策略写入委托形式
         //     - 限价策略：entryType=limit，X/J/L 做多=1D MA20×买入系数、做空=1D MA20×卖出系数，C 取4日高低中值
-        //     - 顺势策略（fundFlowTrend）：entryType=market，允许突破入场
+        //     - 顺势策略（fundFlowTrend）与 LS（连续资金流顺势版，P0）：entryType=market，允许突破入场、及时成交
         const orderRecommends = [];
         for (const recommend of filteredRecommends) {
             const entryType = recommend.entryType === 'limit' ? 'limit' : 'market';
@@ -153,19 +162,44 @@ export const postRecommendData = async (req, res) => {
                     }
                 }
 
-                // 5.2 获取用户今日已交易的币种（去重，必须按交易所隔离）
+                // 5.2 获取用户今日已入场的币种（去重，必须按交易所隔离）
                 // 注意：saveTradeRecord 写入的是 userOptions.userId（users 表 ObjectId）与 exchange(小写)，此处必须一致
                 // 若不带 exchange，同一用户多交易所会互相"吃掉"信号：靠前处理的配置把币种占完，
                 // 靠后处理的配置（如 Binance/Bybit）当日再也拿不到该币种，表现为"无法入场"
-                const tradedSymbols = await TradeRecordModel.find({
+                // 2026-11-26：原来"有记录就算已交易"，未成交的限价挂单也会把币种占掉，LS 的市价信号进不来。
+                // 改为只统计真正已入场的记录：市价单/加仓单，或限价单已成交（entryFilled=true）
+                const todayTradeRecords = await TradeRecordModel.find({
                     userId: option.userId,
                     exchange: option.belong.toLowerCase(),
                     createdAt: {$gte: moment().startOf('day').toDate()},
-                }).distinct('symbol');
+                }).lean();
+                const tradedSymbols = [...new Set(
+                    todayTradeRecords
+                        .filter(record => record.orderType !== 'limit' || record.entryFilled === true)
+                        .map(record => record.symbol)
+                )];
 
-                // 5.3 过滤掉今日已交易的币种，以及已有同价未成交限价挂单的币种
-                //     限价单可能跨日仍挂着（24小时有效）
-                //     注意：只有"同价"才跳过；价格已变化的由 prepareLimitEntryOrders 撤旧挂新
+                // 5.3 候选：剔除今日已入场的币种（未成交限价挂单不占位，见 5.35）
+                const candidateData = orderRecommends.filter(item => !tradedSymbols.includes(item.symbol));
+
+                // 5.35 LS（P0）市价信号：撤掉同币种未成交的限价挂单，直接市价入场，做到及时入场
+                //      已有持仓/撤单失败的币种不做市价，避免同一币种重复开仓
+                const blockedSymbols = new Set();
+                const priorityMarketSymbols = candidateData
+                    .filter(item => item.strategy === PRIORITY_STRATEGY && item.entryType !== 'limit')
+                    .map(item => item.symbol);
+                if (priorityMarketSymbols.length > 0) {
+                    const {cancelled, skipped} = await cancelPendingLimitForMarketEntry(option, priorityMarketSymbols);
+                    if (cancelled.length > 0) {
+                        console.log(`用户 ${option.userId} LS 市价入场，已撤销同币种未成交限价挂单: ${cancelled.join(', ')}`);
+                    }
+                    if (skipped.length > 0) {
+                        console.log(`用户 ${option.userId} LS 市价入场跳过（已有持仓或撤单失败）: ${skipped.join(', ')}`);
+                        skipped.forEach(symbol => blockedSymbols.add(symbol));
+                    }
+                }
+
+                // 撤单后再取未成交限价单，避免把刚撤掉的挂单算进去
                 const pendingLimits = await TradeRecordModel.find({
                     userId: option.userId,
                     exchange: option.belong.toLowerCase(),
@@ -181,8 +215,9 @@ export const postRecommendData = async (req, res) => {
                     pendingLimitPriceMap[record.symbol].push(record.limitPrice);
                 });
 
-                const tradeData = orderRecommends.filter(item => {
-                    if (tradedSymbols.includes(item.symbol)) return false;
+                // 5.4 过滤：已有同价未成交限价挂单的限价委托不重复挂；市价入场照常执行
+                const tradableData = candidateData.filter(item => {
+                    if (blockedSymbols.has(item.symbol)) return false;
                     if (item.entryType !== 'limit') return true;
                     const pendingPrices = pendingLimitPriceMap[item.symbol] || [];
                     return !pendingPrices.some(price => isSameLimitPrice(price, item.limitPrice));
@@ -192,21 +227,21 @@ export const postRecommendData = async (req, res) => {
                     console.log(`用户 ${option.userId} 仍有未成交限价单: ${pendingLimits.map(r => `${r.symbol}@${r.limitPrice}`).join(', ')}`);
                 }
 
-                console.log(`用户 ${option.userId} 今日已交易币种: ${tradedSymbols.join(', ') || '无'}，待下单: ${tradeData.length}个`);
+                console.log(`用户 ${option.userId} 今日已入场币种: ${tradedSymbols.join(', ') || '无'}，待下单: ${tradableData.length}个`);
 
-                // 5.4 限价委托：同一账户同一币种同时只保留一条挂单
+                // 5.5 限价委托：同一账户同一币种同时只保留一条挂单
                 //     同价 -> 保留交易所旧单；异价 -> 先撤旧单再挂新单（跨配置共用同一账户也能撤到）
-                let finalTradeData = tradeData;
-                const limitRecommends = tradeData.filter(item => item.entryType === 'limit');
+                let finalTradeData = tradableData;
+                const limitRecommends = tradableData.filter(item => item.entryType === 'limit');
                 if (!isEmpty(limitRecommends)) {
                     const placeLimits = await prepareLimitEntryOrders(option, limitRecommends);
                     const placeSymbols = new Set(placeLimits.map(item => item.symbol));
-                    finalTradeData = tradeData.filter(item =>
+                    finalTradeData = tradableData.filter(item =>
                         item.entryType !== 'limit' || placeSymbols.has(item.symbol)
                     );
                 }
 
-                // 5.5 执行下单
+                // 5.6 执行下单
                 if (!isEmpty(finalTradeData)) {
                     await apiTrade({userOptions: option, tradeData: finalTradeData});
                     console.log(`用户 ${option.userId} 下单完成，共 ${finalTradeData.length} 个币种`);
