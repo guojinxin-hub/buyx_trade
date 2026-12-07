@@ -11,6 +11,7 @@ import {dbConnect} from "./dbConnect";
 import { startFloatingProfitProtectionScheduler } from "./dataUtils/floatingProfitProtection";
 import { startBreakEvenProtectionScheduler } from "./dataUtils/breakEvenProtection";
 import { startLimitEntryManager } from "./dataUtils/limitEntryManager";
+import { startShortTermSDScheduler } from "./dataUtils/shortTermSD/scheduler";
 
 const app = express();
 
@@ -44,6 +45,10 @@ async function initializeApp() {
         // 启动限价入场单管理器（成交补挂止盈止损 + 24小时未成交撤单）
         startLimitEntryManager();
         console.log('限价入场单管理器启动成功');
+
+        // 启动顺势短线 SD 调度器（独立策略：自带仓位/杠杆/止损/平仓，默认关闭）
+        await startShortTermSDScheduler();
+        console.log('SD 调度器启动流程结束');
     } catch (error) {
         console.error('初始化应用失败:', error);
         process.exit(1);
