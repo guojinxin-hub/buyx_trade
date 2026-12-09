@@ -4,14 +4,13 @@
  * SD 的账户、权益、风险参数都走独立的 collection（shortTermSDAccount / shortTermSDConfig），
  * 不读 userTradeOptions，因此前端"单笔金额 / 杠杆 / 止损比例"这些设置对 SD 完全无效。
  */
-import {ShortTermSDConfigModel, ShortTermSDAccountModel} from "buydip_scheme";
+import {ShortTermSDConfigModel, UserTradeOptionsModel} from "buydip_scheme";
 import moment from "moment";
 
 export const SD_STRATEGY = "shortTermSD";
 
 export const DEFAULT_SD_CONFIG = {
     enabled: false,
-    dryRun: true,
     gate: {
         symbols: ["BTC", "ETH"],
         maPeriod: 50,
@@ -109,10 +108,31 @@ export const loadSDConfig = async () => {
     }
 };
 
-/** 激活的 SD 账户 */
+/**
+ * 激活的 SD 账户
+ *
+ * SD 与其它策略共用同一份用户交易配置（userTradeOptions），不再有独立账户表。
+ * 只取账户身份相关字段（userId / apiKey / belong / isActive），
+ * 仓位、杠杆、止损全部由 SD 自己算，不读 maxVolume / leverage / stopLoss。
+ */
 export const loadSDAccounts = async () => {
     try {
-        return await ShortTermSDAccountModel.find({isActive: true}).sort({createdAt: 1}).lean();
+        const rows = await UserTradeOptionsModel.find({
+            isActive: true,
+            isDelete: {$ne: true},
+        }).sort({createdAt: 1}).lean();
+
+        return rows.map(row => ({
+            _id: row._id,
+            userId: row.userId,
+            name: row.userId ? `用户 ${String(row.userId).slice(-6)}` : String(row._id),
+            belong: row.belong,
+            apiKey: row.apiKey,
+            apiSecret: row.apiSecret,
+            passphrase: row.passphrase,
+            isTestnet: !!row.isTestOption,
+            isActive: true,
+        }));
     } catch (error) {
         console.error("[SD] 读取账户失败:", error.message);
         return [];

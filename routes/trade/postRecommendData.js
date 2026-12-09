@@ -44,8 +44,10 @@ export const postRecommendData = async (req, res) => {
         const { hour } = req.body || {};
 
         // 1. 根据当前时刻查询今日的推荐数据
+        // 排除带内部标记的记录（SD 等自带下单链路的策略，只做后台展示，不走通用下单）
         const query = {
-            createdAt: {$gte: moment().startOf('day').toDate()}
+            createdAt: {$gte: moment().startOf('day').toDate()},
+            "meta.internal": {$ne: true},
         };
         if (hour !== undefined && hour !== null && hour !== '') {
             query.dateTime = Number(hour);

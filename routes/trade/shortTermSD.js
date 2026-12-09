@@ -22,12 +22,10 @@ export const getSDStatus = async (req, res) => {
 
         return formatResponse(res, 200, 0, {
             enabled: cfg.enabled,
-            dryRun: cfg.dryRun,
             date,
             accounts: accounts.map(a => ({
-                id: a._id, name: a.name, belong: a.belong, dryRun: a.dryRun,
-                isTestnet: a.isTestnet, verified: a.verified, equitySource: a.equitySource,
-                manualEquity: a.manualEquity,
+                id: a._id, name: a.name, belong: a.belong,
+                isTestnet: a.isTestnet, verified: a.verified,
             })),
             states: states.map(s => ({
                 accountId: s.accountId, equityStart: s.equityStart, equityNow: s.equityNow,
@@ -40,7 +38,7 @@ export const getSDStatus = async (req, res) => {
                 symbol: t.symbol, direction: t.direction, qty: t.qty, entryPrice: t.entryPrice,
                 currentStop: t.currentStop, initialStop: t.initialStop, leverage: t.leverage,
                 peakR: t.peakR, realizedR: t.realizedR, barsHeld: t.barsHeld,
-                pnlUsdt: t.pnlUsdt, dryRun: t.dryRun, entryTime: t.entryTime,
+                pnlUsdt: t.pnlUsdt, entryTime: t.entryTime,
             })),
             closedToday,
             lastSignals: signals.map(s => ({
@@ -71,7 +69,7 @@ export const initSDConfig = async (req, res) => {
     try {
         const exists = await ShortTermSDConfigModel.findOne();
         if (exists) return formatResponse(res, 200, 0, {created: false}, "配置已存在");
-        const cfg = await ShortTermSDConfigModel.create({enabled: false, dryRun: true});
+        const cfg = await ShortTermSDConfigModel.create({enabled: false});
         return formatResponse(res, 200, 0, {created: true, id: cfg._id}, "已创建默认配置（未启用）");
     } catch (error) {
         return formatResponse(res, 500, 1, {}, error.message);

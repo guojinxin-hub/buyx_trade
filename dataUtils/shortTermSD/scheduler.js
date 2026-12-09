@@ -28,7 +28,7 @@ const safeTick = async (reason) => {
         if (!cfg.enabled) return;
         const result = await runSDTick({cfg});
         const summary = (result.accounts || []).map(a =>
-            `${a.account}${a.dryRun ? "(模拟)" : ""} 权益 ${Number(a.equity || 0).toFixed(2)}`
+            `${a.account} 权益 ${Number(a.equity || 0).toFixed(2)}`
             + ` 平仓 ${a.closed || 0} 更新 ${a.updated || 0} 入场 ${(a.entries || []).length}`
             + `${(a.skipped || []).length ? ` 跳过[${(a.skipped || []).map(s => s.reason).join("; ")}]` : ""}`
         ).join(" | ");

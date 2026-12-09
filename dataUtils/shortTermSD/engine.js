@@ -28,23 +28,10 @@ const DEFAULT_ENTRY_DRIFT_PCT = 0.5;
 
 const dirSign = (direction) => (direction === "buy" ? 1 : -1);
 
-/** 干跑权益：初始模拟资金 + 全部已平仓盈亏 */
-const simulateEquity = async (account) => {
-    const agg = await ShortTermSDTradeModel.aggregate([
-        { $match: {accountId: account._id, status: "closed"} },
-        { $group: {_id: null, pnl: {$sum: "$pnlUsdt"}} },
-    ]);
-    const realized = Number(agg?.[0]?.pnl) || 0;
-    return Number(account.manualEquity) + realized;
-};
-
-const resolveEquity = async (account, adapter) => {
-    if (account.dryRun || account.equitySource === "manual") {
-        const eq = account.dryRun ? await simulateEquity(account) : Number(account.manualEquity);
-        return {equity: eq, source: account.dryRun ? "simulated" : "manual"};
-    }
-    const {equity} = await adapter.fetchEquity();
-    return {equity: Number(equity) || 0, source: "exchange"};
+/** 权益：统一从交易所实时查（与其它策略一致） */
+const resolveEquity = async (adapter) => {
+    const {equity, available} = await adapter.fetchEquity();
+    return {equity: Number(equity) || 0, available: Number(available) || 0, source: "exchange"};
 };
 
 /** 手续费（双边，按成交额） */
@@ -59,13 +46,10 @@ const executeExitAction = async ({account, adapter, trade, action, qty, cfg}) =>
     const direction = trade.direction;
     const entry = Number(trade.entryPrice);
     let fillPrice = Number(action.price);
-    let res = null;
 
-    if (!account.dryRun) {
-        res = await adapter.reducePosition(trade.symbol, direction, qty);
-        if (Number(res?.fillPrice) > 0) fillPrice = Number(res.fillPrice);
-        if (Number(res?.qty) > 0 && Number(res.qty) < qty) qty = Number(res.qty);
-    }
+    const res = await adapter.reducePosition(trade.symbol, direction, qty);
+    if (Number(res?.fillPrice) > 0) fillPrice = Number(res.fillPrice);
+    if (Number(res?.qty) > 0 && Number(res.qty) < qty) qty = Number(res.qty);
 
     const gross = (fillPrice - entry) * qty * dirSign(direction);
     const fee = calcFee(fillPrice, qty, feeRate) + calcFee(entry, qty, feeRate);
@@ -75,7 +59,7 @@ const executeExitAction = async ({account, adapter, trade, action, qty, cfg}) =>
         qty,
         pnlUsdt: gross - fee,
         fee,
-        orderId: !account.dryRun ? (res?.orderId || "") : "",
+        orderId: res?.orderId || "",
     };
 };
 
@@ -143,10 +127,8 @@ const managePositions = async ({account, adapter, cfg, state, barTime, openTrade
                 for (const action of actions) {
                     if (action.type === "moveStop") {
                         newStop = Number(action.price);
-                        if (!account.dryRun) {
-                            const res = await adapter.placeStop(trade.symbol, trade.direction, newStop, qty);
-                            if (res?.orderId) orderIds.push(res.orderId);
-                        }
+                        const res = await adapter.placeStop(trade.symbol, trade.direction, newStop, qty);
+                        if (res?.orderId) orderIds.push(res.orderId);
                         logs.push(`${trade.symbol} ${moment.utc(bar.t).format("MM-DD HH:mm")} 移动止损 → ${newStop}`);
                         continue;
                     }
@@ -204,9 +186,7 @@ const managePositions = async ({account, adapter, cfg, state, barTime, openTrade
             };
 
             if (tradeClosed) {
-                if (!account.dryRun) {
-                    await adapter.cancelStops(trade.symbol);
-                }
+                await adapter.cancelStops(trade.symbol);
                 await ShortTermSDTradeModel.findByIdAndUpdate(trade._id, {
                     $set: {
                         ...baseFields,
@@ -274,16 +254,8 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
         try {
             const openTrades = await ShortTermSDTradeModel.find({accountId: account._id, status: "open"}).lean();
 
-            // 模拟模式不依赖交易所私有接口：合约精度用默认值，价格走公开行情
-            let meta;
-            if (account.dryRun) {
-                meta = {stepSize: 0.001, tickSize: 0.01, maxLeverage: Number(cfg.risk.maxLeverage)};
-            } else {
-                meta = await adapter.getSymbolMeta(signal.symbol);
-            }
-            const markPrice = account.dryRun
-                ? await getMarkPrice(signal.symbol)
-                : (await adapter.getMarkPrice(signal.symbol) || await getMarkPrice(signal.symbol));
+            const meta = await adapter.getSymbolMeta(signal.symbol);
+            const markPrice = await adapter.getMarkPrice(signal.symbol) || await getMarkPrice(signal.symbol);
             if (!markPrice) {
                 skipped.push({symbol: signal.symbol, reason: "取不到最新价"});
                 continue;
@@ -346,17 +318,12 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
             let orderId = "";
             let stopOrderId = "";
 
-            if (account.dryRun) {
-                const slip = Number(cfg.risk.slippageRate) || 0;
-                fillPrice = signal.direction === "buy" ? markPrice * (1 + slip) : markPrice * (1 - slip);
-            } else {
-                await adapter.setLeverage(signal.symbol, sizing.leverage);
-                const res = await adapter.placeMarket(signal.symbol, signal.direction, rounded.qty);
-                orderId = res?.orderId || "";
-                if (Number(res?.fillPrice) > 0) fillPrice = Number(res.fillPrice);
-                const stopRes = await adapter.placeStop(signal.symbol, signal.direction, stopPrice, rounded.qty);
-                stopOrderId = stopRes?.orderId || "";
-            }
+            await adapter.setLeverage(signal.symbol, sizing.leverage);
+            const res = await adapter.placeMarket(signal.symbol, signal.direction, rounded.qty);
+            orderId = res?.orderId || "";
+            if (Number(res?.fillPrice) > 0) fillPrice = Number(res.fillPrice);
+            const stopRes = await adapter.placeStop(signal.symbol, signal.direction, stopPrice, rounded.qty);
+            stopOrderId = stopRes?.orderId || "";
 
             // 实际入场价与止损可能因成交价变化，重算 1R
             const rUnit = Math.abs(fillPrice - stopPrice);
@@ -390,7 +357,7 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
                 barsHeld: 0,
                 feesUsdt: entryFee,
                 pnlUsdt: -entryFee,
-                dryRun: !!account.dryRun,
+                dryRun: false,
                 orderIds: [orderId, stopOrderId].filter(Boolean),
                 logs: [
                     `信号 ${signal.direction} @ ${signal.entryPrice}，实际入场 ${fillPrice.toFixed(6)}`
@@ -419,7 +386,7 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
 
             log(`✔ 入场 ${signal.symbol} ${signal.direction} @ ${fillPrice.toFixed(6)} 数量 ${rounded.qty}`
                 + ` 杠杆 ${sizing.leverage}x 保证金 ${(rounded.notional / sizing.leverage).toFixed(2)}`
-                + ` 风险 ${rounded.riskUsdt.toFixed(2)} 止损 ${stopPrice.toFixed(6)}${account.dryRun ? "（模拟）" : ""}`);
+                + ` 风险 ${rounded.riskUsdt.toFixed(2)} 止损 ${stopPrice.toFixed(6)}`);
             void tradeDoc;
         } catch (error) {
             skipped.push({symbol: signal.symbol, reason: `异常：${error.message}`});
@@ -448,15 +415,15 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
     for (const account of accounts) {
         try {
             // 模拟模式不需要交易所私有接口（也不该用占位 key 去构造客户端）
-            const adapter = account.dryRun ? null : createSDAdapter(account);
+            const adapter = createSDAdapter(account);
 
-            if (!account.dryRun && !adapter.verified && !account.verified) {
+            if (!adapter.verified && !account.verified) {
                 log(`${account.name} 跳过：${account.belong} 适配器尚未实盘核对（请先 verification 后再打开）`);
                 results.push({account: account.name, skipped: "adapter-unverified"});
                 continue;
             }
 
-            const {equity, source} = await resolveEquity(account, adapter);
+            const {equity} = await resolveEquity(adapter);
             if (!Number.isFinite(equity) || equity <= 0) {
                 log(`${account.name} 跳过：权益无效（${equity}）`);
                 results.push({account: account.name, skipped: "invalid-equity"});
@@ -481,9 +448,7 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
             results.push({
                 account: account.name,
                 exchange: account.belong,
-                dryRun: !!account.dryRun,
                 equity,
-                equitySource: source,
                 ...managed,
                 entries: signalResult.entries,
                 skipped: signalResult.skipped,
