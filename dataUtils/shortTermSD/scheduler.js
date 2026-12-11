@@ -44,15 +44,10 @@ const safeTick = async (reason) => {
 export const startShortTermSDScheduler = async () => {
     try {
         const cfg = await loadSDConfig();
-        if (!cfg.enabled) {
-            log("SD 未启用（shortTermSDConfig.enabled=false），调度器不启动");
-            return;
-        }
 
-        // 启动补跑（只管理已有持仓）
-        safeTick("启动补跑");
-
-        // 执行延迟秒数可后台配（live.execDelaySec），避免和引擎抢同一条信号
+        // ⚠️ 定时任务必须无条件注册：enabled 在每轮 safeTick 里实时判断。
+        // 如果在这里就 return，服务启动时 SD 恰好是关闭状态，之后在后台打开也不会生效
+        // （之前就是这样：调度器启动那一刻 enabled=false 直接退出，永远不再创建任务）。
         const delaySec = Math.max(0, Math.min(300, Number(cfg.live?.execDelaySec) || 20));
         const rule = new schedule.RecurrenceRule();
         rule.tz = "Etc/UTC";
@@ -67,7 +62,13 @@ export const startShortTermSDScheduler = async () => {
         rule30.second = 0;
         schedule.scheduleJob(rule30, () => safeTick("整点巡检"));
 
-        log(`SD 调度器已启动（每根 30M 收盘后 ${delaySec}s 执行，整点 :05 巡检）`);
+        log(`SD 调度器已注册（每根 30M 收盘后 ${delaySec}s 执行，整点 :05 巡检）`);
+        if (!cfg.enabled) {
+            log("当前 SD 未启用，每轮会跳过；后台打开开关后下一轮自动生效，无需重启");
+        } else {
+            // 启动补跑（只管理已有持仓）
+            safeTick("启动补跑");
+        }
     } catch (error) {
         log(`启动失败: ${error.message}`);
     }
