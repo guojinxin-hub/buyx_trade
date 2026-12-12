@@ -56,7 +56,9 @@ export const getSDStatus = async (req, res) => {
 
 export const runSDTickOnce = async (req, res) => {
     try {
-        const result = await triggerSDTick();
+        // 引擎推送时会带上刚出信号的 K 线时间，避免与"最近已收盘"错位
+        const {barTime} = req.body || {};
+        const result = await triggerSDTick(barTime);
         return formatResponse(res, 200, 0, result, "success");
     } catch (error) {
         console.error("[SD] 手动执行失败:", error);

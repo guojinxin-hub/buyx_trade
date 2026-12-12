@@ -132,6 +132,8 @@ export const loadSDAccounts = async () => {
             passphrase: row.passphrase,
             isTestnet: !!row.isTestOption,
             isActive: true,
+            // 原始记录：apiTrade 下单需要完整 userOptions（含 currency / isTestOption 等）
+            raw: row,
         }));
     } catch (error) {
         console.error("[SD] 读取账户失败:", error.message);

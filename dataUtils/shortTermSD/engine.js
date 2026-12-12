@@ -16,6 +16,8 @@ import moment from "moment";
 import {ShortTermSDSignalModel, ShortTermSDTradeModel} from "buydip_scheme";
 import {loadSDConfig, loadSDAccounts} from "./config";
 import {createSDAdapter} from "./exchange";
+import {apiTrade} from "../apiTrade";
+import {executeReducePosition} from "../closePositions";
 import {computeSizing, roundQty} from "./sizing";
 import {stepTrade} from "./exits";
 import {getKlines30m, closedKlines, emaLast, getMarkPrice, lastClosedBarTime} from "./marketData";
@@ -41,13 +43,78 @@ const calcFee = (price, qty, feeRate) => Number(price) * Number(qty) * Number(fe
  * 执行一个出场动作
  * @returns {Promise<{fillPrice:number, pnlUsdt:number, fee:number, orderId:string}>}
  */
+/**
+ * 挂/移动止损单
+ *
+ * 优先走各交易所"已有且生产验证过"的保护单接口（按百分比计算触发价），
+ * 没有对应能力的交易所退回 SD 适配器的 placeStop（按绝对价挂条件单）。
+ */
+const placeStopOrder = async ({account, adapter, trade, stopPrice, qty}) => {
+    const entry = Number(trade.entryPrice);
+    const pct = Math.abs(Number(stopPrice) - entry) / entry * 100;
+    const belong = account.belong;
+
+    try {
+        if (belong === "Binance") {
+            const trader = adapter.trader;
+            if (trader?.placeEntryProtection) {
+                await trader.placeEntryProtection({
+                    symbol: `${String(trade.symbol).toUpperCase()}USDT`,
+                    direction: trade.direction === "buy" ? "buy" : "sell",
+                    entryPrice: entry,
+                    takeProfitPercent: 0,
+                    stopLossPercent: pct,
+                });
+                return {orderId: "", via: "placeEntryProtection"};
+            }
+        }
+        // 其它交易所或上面不可用时，退回适配器按绝对价挂
+        const res = await adapter.placeStop(trade.symbol, trade.direction, stopPrice, qty);
+        return {orderId: res?.orderId || "", via: "adapter"};
+    } catch (e) {
+        log(`${trade.symbol} 移动止损失败（不影响持仓）：${e.message}`);
+        return {orderId: "", via: "failed", error: e.message};
+    }
+};
+
+/**
+ * 平仓后撤销保护单
+ * 优先用各交易所自带的"取消条件单"能力，没有则退回 SD 适配器。
+ */
+const cancelProtectionOrders = async ({account, adapter, symbol}) => {
+    const belong = account.belong;
+    try {
+        if (belong === "Binance" && adapter.trader?.cancelOrders) {
+            await adapter.trader.cancelOrders(`${String(symbol).toUpperCase()}USDT`, "all");
+            return;
+        }
+        if (belong === "OKX" && adapter.trader?.cancelAllOrders) {
+            await adapter.trader.cancelAllOrders(`${String(symbol).toUpperCase()}-USDT-SWAP`);
+            return;
+        }
+        if (belong === "Bybit" && adapter.trader?.cancelAllOrders) {
+            await adapter.trader.cancelAllOrders(`${String(symbol).toUpperCase()}USDT`);
+            return;
+        }
+        await adapter.cancelStops(symbol);
+    } catch (e) {
+        log(`${symbol} 撤销保护单失败（不影响已平仓位）：${e.message}`);
+    }
+};
+
 const executeExitAction = async ({account, adapter, trade, action, qty, cfg}) => {
     const feeRate = Number(cfg.risk.feeRate) || 0.0005;
     const direction = trade.direction;
     const entry = Number(trade.entryPrice);
     let fillPrice = Number(action.price);
 
-    const res = await adapter.reducePosition(trade.symbol, direction, qty);
+    // 与全平走同一套实现（executeReducePosition 复用各交易所已有客户端）
+    const res = await executeReducePosition({
+        userOptions: account.raw,
+        symbol: trade.symbol,
+        direction,
+        qty,
+    });
     if (Number(res?.fillPrice) > 0) fillPrice = Number(res.fillPrice);
     if (Number(res?.qty) > 0 && Number(res.qty) < qty) qty = Number(res.qty);
 
@@ -127,7 +194,8 @@ const managePositions = async ({account, adapter, cfg, state, barTime, openTrade
                 for (const action of actions) {
                     if (action.type === "moveStop") {
                         newStop = Number(action.price);
-                        const res = await adapter.placeStop(trade.symbol, trade.direction, newStop, qty);
+                        // 移动止损：先撤旧条件单，再按新价重挂（与全平/减仓共用同一适配层）
+                        const res = await placeStopOrder({account, adapter, trade, stopPrice: newStop, qty});
                         if (res?.orderId) orderIds.push(res.orderId);
                         logs.push(`${trade.symbol} ${moment.utc(bar.t).format("MM-DD HH:mm")} 移动止损 → ${newStop}`);
                         continue;
@@ -186,7 +254,8 @@ const managePositions = async ({account, adapter, cfg, state, barTime, openTrade
             };
 
             if (tradeClosed) {
-                await adapter.cancelStops(trade.symbol);
+                // 平仓后撤销该合约的剩余条件单，走各交易所已有的撤单能力
+                await cancelProtectionOrders({account, adapter, symbol: trade.symbol});
                 await ShortTermSDTradeModel.findByIdAndUpdate(trade._id, {
                     $set: {
                         ...baseFields,
@@ -313,17 +382,39 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
                 continue;
             }
 
-            // —— 执行 ——
+            // —— 执行：走与其它策略完全相同的下单入口 apiTrade ——
+            // SD 只负责"算多少"（数量/杠杆/止损百分比），下单本身复用生产验证过的
+            // binanceTrade / gateTrade / okxTrade / bybitTrade，不再单独维护一套交易所调用。
             let fillPrice = markPrice;
             let orderId = "";
-            let stopOrderId = "";
 
-            await adapter.setLeverage(signal.symbol, sizing.leverage);
-            const res = await adapter.placeMarket(signal.symbol, signal.direction, rounded.qty);
-            orderId = res?.orderId || "";
-            if (Number(res?.fillPrice) > 0) fillPrice = Number(res.fillPrice);
-            const stopRes = await adapter.placeStop(signal.symbol, signal.direction, stopPrice, rounded.qty);
-            stopOrderId = stopRes?.orderId || "";
+            const stopLossPct = Math.abs(markPrice - stopPrice) / markPrice * 100;
+
+            // ⚠️ maxVolume 是「保证金」，不是名义仓位：
+            //    binanceTrade.executeTrade 里 quantity = usdtAmount × leverage / price
+            // 所以这里必须传 名义 ÷ 杠杆，否则仓位会被放大 leverage 倍。
+            const marginUsdt = rounded.notional / sizing.leverage;
+
+            const sdUserOptions = {
+                ...account.raw,
+                maxVolume: String(Number(marginUsdt.toFixed(4))),
+                leverage: String(sizing.leverage),
+                stopLoss: String(Number(stopLossPct.toFixed(4))),
+                takeProfit: "",
+                direction: "all",
+                insurance: String(account.raw?.insurance || "0"),
+            };
+            await apiTrade({
+                userOptions: sdUserOptions,
+                tradeData: [{
+                    symbol: signal.symbol,
+                    direction: signal.direction,
+                    entryType: "market",
+                    price: markPrice,
+                }],
+            });
+            log(`${signal.symbol} 已通过 apiTrade 下单（保证金 ${marginUsdt.toFixed(2)} × ${sizing.leverage}x `
+                + `= 名义 ${rounded.notional.toFixed(2)} USDT，止损 ${stopLossPct.toFixed(2)}%）`);
 
             // 实际入场价与止损可能因成交价变化，重算 1R
             const rUnit = Math.abs(fillPrice - stopPrice);
@@ -358,7 +449,7 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
                 feesUsdt: entryFee,
                 pnlUsdt: -entryFee,
                 dryRun: false,
-                orderIds: [orderId, stopOrderId].filter(Boolean),
+                orderIds: [orderId].filter(Boolean),
                 logs: [
                     `信号 ${signal.direction} @ ${signal.entryPrice}，实际入场 ${fillPrice.toFixed(6)}`
                     + `，止损 ${stopPrice.toFixed(6)}${capped ? "（1.5ATR 裁剪）" : ""}`
@@ -407,7 +498,7 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
     const target = Number(barTime) || lastClosedBarTime();
     const accounts = await loadSDAccounts();
     if (!accounts.length) {
-        log("没有激活的 SD 账户（shortTermSDAccount.isActive=true）");
+        log("没有激活的用户交易账户（userTradeOptions: isActive=true 且未删除）");
         return {barTime: target, accounts: []};
     }
 

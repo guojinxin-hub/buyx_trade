@@ -543,3 +543,118 @@ export const executeBybitClosePositions = async ({tradeData, userOptions}) => {
         throw error;
     }
 };
+/**
+ * 按数量减仓（SD 分批止盈用）
+ *
+ * 与 executeClosePositions 走同一套交易所客户端和重试逻辑，区别只是
+ * 全平用 closePosition()，这里用"指定数量的市价 reduceOnly 单"。
+ *
+ * @param {Object} p
+ * @param {Object} p.userOptions - userTradeOptions 记录
+ * @param {string} p.symbol
+ * @param {string} p.direction - buy/sell（持仓方向）
+ * @param {number} p.qty - 要平掉的数量（正数）
+ * @returns {Promise<{orderId:string, fillPrice:number, qty:number}>}
+ */
+export const executeReducePosition = async ({userOptions, symbol, direction, qty}) => {
+    const {belong} = userOptions;
+    const reduceQty = Number(qty);
+    if (!(reduceQty > 0)) throw new Error(`减仓数量无效: ${qty}`);
+    // 平仓方向与持仓相反
+    const closeSide = direction === "buy" ? "sell" : "buy";
+
+    switch (belong) {
+        case "Binance": {
+            const {apiKey, apiSecret, isTestOption} = userOptions;
+            const trader = new BinanceFuturesTrade(decrypt(apiKey), decrypt(apiSecret), isTestOption);
+            const res = await retryRequest(() =>
+                trader.client.placeMarketOrder(`${symbol}USDT`, closeSide.toUpperCase(), reduceQty, true));
+            return {
+                orderId: String(res?.orderId || ""),
+                fillPrice: Number(res?.avgPrice) || 0,
+                qty: Number(res?.executedQty) || reduceQty,
+            };
+        }
+        case "OKX": {
+            const {apiKey, apiSecret, passphrase, isTestOption} = userOptions;
+            const trader = new OKXFuturesTrade(decrypt(apiKey), decrypt(apiSecret), decrypt(passphrase), isTestOption);
+            const instId = `${String(symbol).toUpperCase()}-USDT-SWAP`;
+
+            // ⚠️ OKX 的 sz 单位是「张」，且双向持仓必须传 posSide。
+            // 照 closePosition() 的做法：从实际持仓读 pos / posSide，再按比例折算张数。
+            const positions = await retryRequest(() => trader.client.getPositions(instId));
+            const position = (positions || []).find(p => p.instId === instId && Number(p.pos) !== 0);
+            if (!position) throw new Error(`OKX 无 ${instId} 持仓`);
+
+            const heldContracts = Math.abs(Number(position.pos));   // 持仓张数
+            const contracts = Math.min(reduceQty, heldContracts);   // 本次要平多少张
+            const row = await retryRequest(() => trader.client.placeOrder({
+                instId,
+                tdMode: position.mgnMode || "cross",
+                side: closeSide,
+                ordType: "market",
+                sz: String(contracts),
+                posSide: position.posSide || "net",
+                reduceOnly: true,
+            }));
+            const order = row?.data?.[0] || row?.[0] || {};
+            return {
+                orderId: String(order.ordId || ""),
+                fillPrice: Number(order.avgPx) || 0,
+                qty: Number(order.accFillSz) || contracts,
+            };
+        }
+        case "Bybit": {
+            const {apiKey, apiSecret, isTestOption} = userOptions;
+            const trader = new BybitFuturesTrade(decrypt(apiKey), decrypt(apiSecret), isTestOption);
+            const bybitSymbol = `${String(symbol).toUpperCase()}USDT`;
+
+            // Bybit V5：qty 单位是 base coin（与 SD 的币数量口径一致）；
+            // 双向持仓(hedge)必须传 positionIdx：1=Buy 侧 2=Sell 侧，单向模式传 0。
+            let positionIdx = 0;
+            try {
+                const posList = await retryRequest(() => trader.client.getPositions(bybitSymbol));
+                const list = Array.isArray(posList) ? posList : (posList?.result?.list || []);
+                const held = list.find(p => Number(p.size) > 0);
+                if (held && held.positionIdx !== undefined && held.positionIdx !== null) {
+                    positionIdx = Number(held.positionIdx);
+                }
+            } catch (e) {
+                // 查不到持仓就按单向模式处理，交易所会给出明确报错
+            }
+
+            const row = await retryRequest(() => trader.client.placeOrder({
+                symbol: bybitSymbol,
+                side: closeSide === "buy" ? "Buy" : "Sell",
+                orderType: "Market",
+                qty: reduceQty,
+                reduceOnly: true,
+                positionIdx,
+            }));
+            const order = row?.result || row || {};
+            return {
+                orderId: String(order.orderId || ""),
+                fillPrice: Number(order.avgPrice) || 0,
+                qty: Number(order.cumExecQty) || reduceQty,
+            };
+        }
+        case "Gate": {
+            // Gate 用 gate-api SDK，SD 适配器里已实现过按数量减仓，这里转调
+            const {createSDAdapter} = await import("./shortTermSD/exchange");
+            const adapter = createSDAdapter({
+                belong,
+                apiKey: userOptions.apiKey,
+                apiSecret: userOptions.apiSecret,
+                isTestnet: !!userOptions.isTestOption,
+            });
+            const res = await adapter.reducePosition(symbol, direction, reduceQty);
+            return {
+                orderId: String(res?.orderId || ""),
+                fillPrice: Number(res?.fillPrice) || 0,
+                qty: Number(res?.qty) || reduceQty,
+            };
+        }
+        default:
+            throw new Error(`按数量减仓暂不支持 ${belong}`);
+    }
+};

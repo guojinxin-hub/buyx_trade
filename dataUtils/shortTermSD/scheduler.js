@@ -75,7 +75,11 @@ export const startShortTermSDScheduler = async () => {
 };
 
 /** 手动触发一次（接口/脚本） */
-export const triggerSDTick = async () => {
+/**
+ * 立即执行一轮（供引擎推送 / 手动触发）
+ * @param {number} [barTime] 指定 K 线时间，不传则用最近已收盘的 30M
+ */
+export const triggerSDTick = async (barTime) => {
     const cfg = await loadSDConfig();
-    return await runSDTick({cfg});
+    return await runSDTick({cfg, barTime: Number(barTime) || undefined});
 };

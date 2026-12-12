@@ -30,6 +30,13 @@ const FACTORY = {
 
 export const SUPPORTED_EXCHANGES = Object.keys(FACTORY);
 
+/**
+ * 构造适配器
+ *
+ * 注意：这里传的是 userTradeOptions 里的**加密** apiKey/apiSecret，
+ * 由各适配器构造函数内部自行 decrypt（与 binanceTrade.js 等既有调用保持一致）。
+ * 不要在工厂层再解一次，否则会变成二次解密而报 "reading 'words'"。
+ */
 export const createSDAdapter = (account) => {
     const Cls = FACTORY[account?.belong];
     if (!Cls) throw new Error(`SD 暂不支持交易所 ${account?.belong}`);
