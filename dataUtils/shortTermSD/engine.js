@@ -13,7 +13,7 @@
  *     因此通用模块不会把这些仓位当成自己的单子去平。
  */
 import moment from "moment";
-import {ShortTermSDSignalModel, ShortTermSDTradeModel} from "buydip_scheme";
+import {ShortTermSDSignalModel, ShortTermSDTradeModel, OverallRecModel} from "buydip_scheme";
 import {loadSDConfig, loadSDAccounts} from "./config";
 import {createSDAdapter} from "./exchange";
 import {apiTrade} from "../apiTrade";
@@ -326,7 +326,9 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
             const meta = await adapter.getSymbolMeta(signal.symbol);
             const markPrice = await adapter.getMarkPrice(signal.symbol) || await getMarkPrice(signal.symbol);
             if (!markPrice) {
-                skipped.push({symbol: signal.symbol, reason: "取不到最新价"});
+                const skipReason = "取不到最新价";
+                skipped.push({symbol: signal.symbol, reason: skipReason});
+                await ShortTermSDSignalModel.findByIdAndUpdate(signal._id, {$set: {skipReason}}).catch(() => {});
                 continue;
             }
 
@@ -335,7 +337,12 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
                 ? Number(cfg.entry.maxEntryDriftPct)
                 : DEFAULT_ENTRY_DRIFT_PCT;
             if (drift > maxDriftPct) {
-                skipped.push({symbol: signal.symbol, reason: `价格偏离信号 ${drift.toFixed(2)}% > ${maxDriftPct}%`});
+                const skipReason = `价格偏离信号 ${drift.toFixed(2)}% > ${maxDriftPct}%`;
+                skipped.push({symbol: signal.symbol, reason: skipReason});
+                // 把跳过原因写回信号，后台才能说清"为什么没下单"
+                await ShortTermSDSignalModel.findByIdAndUpdate(signal._id, {
+                    $set: {skipReason},
+                }).catch(() => {});
                 continue;
             }
 
@@ -358,13 +365,17 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
                 leverageBufferPct: Number(cfg.live?.leverageBufferPct) || 0,
             });
             if (!sizing.feasible) {
-                skipped.push({symbol: signal.symbol, reason: `仓位不可行：${sizing.reason}`});
+                const skipReason = `仓位不可行：${sizing.reason}`;
+                skipped.push({symbol: signal.symbol, reason: skipReason});
+                await ShortTermSDSignalModel.findByIdAndUpdate(signal._id, {$set: {skipReason}}).catch(() => {});
                 continue;
             }
 
             const rounded = roundQty(sizing, meta.stepSize);
             if (!Number.isFinite(rounded.qty) || rounded.qty <= 0) {
-                skipped.push({symbol: signal.symbol, reason: `数量取整为 0（步长 ${meta.stepSize}）`});
+                const skipReason = `数量取整为 0（步长 ${meta.stepSize}）`;
+                skipped.push({symbol: signal.symbol, reason: skipReason});
+                await ShortTermSDSignalModel.findByIdAndUpdate(signal._id, {$set: {skipReason}}).catch(() => {});
                 continue;
             }
 
@@ -378,7 +389,9 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
                 newNotional: rounded.notional,
             });
             if (!gate.allowed) {
-                skipped.push({symbol: signal.symbol, reason: gate.reason});
+                const skipReason = gate.reason;
+                skipped.push({symbol: signal.symbol, reason: skipReason});
+                await ShortTermSDSignalModel.findByIdAndUpdate(signal._id, {$set: {skipReason}}).catch(() => {});
                 continue;
             }
 
@@ -463,6 +476,34 @@ const processSignals = async ({account, adapter, cfg, state, barTime, equity}) =
             await ShortTermSDSignalModel.findByIdAndUpdate(signal._id, {
                 $addToSet: {executedAccounts: accountKey},
             });
+
+            // 只有真的下单成功才写推荐记录（OverallRecModel）——
+            // 后台「推荐日历」展示的是"已下单的推荐"，没成交的信号不出现
+            try {
+                const heat = Number(signal.flowIndexes?.[signal.flowIndexes.length - 1] || 1);
+                const exists = await OverallRecModel.findOne({
+                    strategy: "shortTermSD",
+                    symbol: signal.symbol,
+                    dateTime: Number(signal.barTime),
+                }).lean();
+                if (!exists) {
+                    await OverallRecModel.create({
+                        symbol: signal.symbol,
+                        tag: "shortTermSD",
+                        direction: signal.direction,
+                        price: String(signal.entryPrice),
+                        entryType: "market",
+                        orderPrice: Number(signal.entryPrice) || null,
+                        ratingIndex: 1,
+                        heatIndex: String(Number(heat.toFixed(2))),
+                        strategy: "shortTermSD",
+                        dateTime: Number(signal.barTime),
+                        meta: {source: "shortTermSD", internal: true, accountId: accountKey},
+                    });
+                }
+            } catch (e) {
+                log(`${signal.symbol} 推荐记录写入失败（不影响已开仓）: ${e.message}`);
+            }
 
             entries.push({
                 symbol: signal.symbol,
@@ -561,9 +602,15 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
             {status: "pending", expiresAt: {$lt: now}, "executedAccounts.0": {$exists: true}},
             {$set: {status: "executed"}}
         );
+        // 没有账户执行 → expired。已经写过具体 skipReason 的保留（比如价格偏离多少），
+        // 没写过的才用笼统说明，避免把具体原因覆盖掉
         await ShortTermSDSignalModel.updateMany(
             {status: "pending", expiresAt: {$lt: now}, executedAccounts: {$size: 0}},
-            {$set: {status: "expired", skipReason: "超时未执行（价格偏离或账户未就绪）"}}
+            {$set: {status: "expired"}}
+        );
+        await ShortTermSDSignalModel.updateMany(
+            {status: "expired", skipReason: {$exists: false}},
+            {$set: {skipReason: "超时未执行（无账户尝试执行）"}}
         );
     } catch (error) {
         // 忽略
