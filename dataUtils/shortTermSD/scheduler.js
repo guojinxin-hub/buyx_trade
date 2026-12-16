@@ -27,11 +27,23 @@ const safeTick = async (reason) => {
         const cfg = await loadSDConfig();
         if (!cfg.enabled) return;
         const result = await runSDTick({cfg});
-        const summary = (result.accounts || []).map(a =>
-            `${a.account} 权益 ${Number(a.equity || 0).toFixed(2)}`
-            + ` 平仓 ${a.closed || 0} 更新 ${a.updated || 0} 入场 ${(a.entries || []).length}`
-            + `${(a.skipped || []).length ? ` 跳过[${(a.skipped || []).map(s => s.reason).join("; ")}]` : ""}`
-        ).join(" | ");
+        // 注意：a.skipped 有两种形态——账号级跳过的字符串（"adapter-unverified" 等）
+        // 和信号级跳过的数组 [{symbol, reason}]，这里都要兼容
+        const skippedText = (skipped) => {
+            if (!skipped) return "";
+            if (typeof skipped === "string") return skipped;
+            if (Array.isArray(skipped)) {
+                return skipped.map(s => (typeof s === "string" ? s : `${s.symbol || ""}${s.reason || ""}`)).join("; ");
+            }
+            return String(skipped);
+        };
+        const summary = (result.accounts || []).map(a => {
+            const sk = skippedText(a.skipped);
+            return `${a.account} 权益 ${Number(a.equity || 0).toFixed(2)}`
+                + ` 平仓 ${a.closed || 0} 更新 ${a.updated || 0} 入场 ${(a.entries || []).length}`
+                + `${sk ? ` 跳过[${sk}]` : ""}`
+                + `${a.error ? ` 错误[${a.error}]` : ""}`;
+        }).join(" | ");
         if (summary) log(`${reason} 完成 → ${summary}`);
     } catch (error) {
         log(`${reason} 执行失败: ${error.message}`);

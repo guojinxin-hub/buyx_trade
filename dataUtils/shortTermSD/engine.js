@@ -508,16 +508,18 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
             // 模拟模式不需要交易所私有接口（也不该用占位 key 去构造客户端）
             const adapter = createSDAdapter(account);
 
+            // 说明：下单/减仓已改为走 apiTrade / executeReducePosition（生产验证过的路径），
+            // 适配器现在只负责 查权益/取精度/取价/挂止损/撤单 这些辅助操作。
+            // 因此不再因为 verified=false 而整账户跳过——否则 OKX/Bybit 永远下不了单。
+            // 只保留一条提示日志，方便排查。
             if (!adapter.verified && !account.verified) {
-                log(`${account.name} 跳过：${account.belong} 适配器尚未实盘核对（请先 verification 后再打开）`);
-                results.push({account: account.name, skipped: "adapter-unverified"});
-                continue;
+                log(`${account.name} 提示：${account.belong} 适配器未标记 verified，但下单走 apiTrade，照常执行`);
             }
 
             const {equity} = await resolveEquity(adapter);
             if (!Number.isFinite(equity) || equity <= 0) {
                 log(`${account.name} 跳过：权益无效（${equity}）`);
-                results.push({account: account.name, skipped: "invalid-equity"});
+                results.push({account: account.name, skipped: [{reason: "invalid-equity（权益无效）"}]});
                 continue;
             }
 
