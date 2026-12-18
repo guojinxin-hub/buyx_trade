@@ -92,14 +92,6 @@ const evalGate = (daily, dayStart, cfg) => {
     return {regime: "default", allowBuy: false, allowSell: false};
 };
 
-const evalDirection = (daily, dayStart, cfg) => {
-    const closes = daily.filter(d => d.t < dayStart).map(d => d.c);
-    if (closes.length < cfg.coin.maPeriod + 1) return null;
-    const ma = calcMA(closes, cfg.coin.maPeriod);
-    const close = closes[closes.length - 1];
-    return close > ma ? "buy" : (close < ma ? "sell" : null);
-};
-
 /** 资金流指数（成交额代理，与引擎 klineProxy 一致） */
 const flowIndexAt = (ks, i, basePeriod) => {
     const cur = ks[i].q > 0 ? ks[i].q : ks[i].v;
@@ -109,46 +101,44 @@ const flowIndexAt = (ks, i, basePeriod) => {
     return avg > 0 ? cur / avg : null;
 };
 
-/**
- * 入场判定（与引擎 detectEntry 同口径，支持 wickMode）
- */
-const detect = (ks, i, dir, cfg) => {
-    const e = cfg.entry;
-    const look = e.wickLookback;
-    if (i < Math.max(look + 2, e.atrPeriod + 1, e.flowBasePeriod + 1)) return null;
+/** 信号K 处 MA（收盘价口径） */
+const maAt = (ks, i, period) => {
+    if (i < period - 1) return null;
+    return calcMA(ks.slice(i - period + 1, i + 1).map(k => k.c), period);
+};
 
-    // 资金流连续 N 根
-    const flows = [];
-    for (let k = e.flowLookback; k >= 1; k--) flows.push(flowIndexAt(ks, i - k + 1, e.flowBasePeriod));
+/** 方向：信号K 最高价 < MA → 做多；> MA → 做空 */
+const directionByMA = (ks, i, cfg) => {
+    const ma = maAt(ks, i, cfg.entry.maPeriod);
+    if (ma === null || !Number.isFinite(ks[i].h)) return null;
+    if (ks[i].h < ma) return "buy";
+    if (ks[i].h > ma) return "sell";
+    return null;
+};
+
+/**
+ * 入场判定（与引擎 detectEntry 同口径）：
+ *   成交量 > 前一根 × N 且 最高价 vs MA 定方向 且 资金流指数 > 阈值
+ */
+const detect = (ks, i, cfg) => {
+    const e = cfg.entry;
+    const maPeriod = Number(e.maPeriod) || 200;
+    if (i < Math.max(maPeriod - 1, e.atrPeriod + 1, e.flowBasePeriod + 1)) return null;
+
+    const dir = directionByMA(ks, i, cfg);
+    if (!dir) return null;
+
+    // 资金流指数（只看信号K 这一根）
+    const flows = [flowIndexAt(ks, i, e.flowBasePeriod)];
     if (flows.some(f => f === null || f <= e.flowThreshold)) return null;
 
     // 成交量
     const vf = e.volumeField === "q" ? "q" : "v";
     if (!(ks[i][vf] > e.volumeMultiplier * ks[i - 1][vf])) return null;
 
-    // 插针（last / window）
-    const wickCheck = (idx) => {
-        const win = ks.slice(Math.max(0, idx - look), idx);
-        if (!win.length) return null;
-        if (dir === "buy") {
-            const lo = Math.min(...win.map(k => k.l));
-            return (ks[idx].l < lo && ks[idx].c > lo) ? lo : null;
-        }
-        const hi = Math.max(...win.map(k => k.h));
-        return (ks[idx].h > hi && ks[idx].c < hi) ? hi : null;
-    };
-    const lastIdx = i;
-    const first = e.wickMode === "window" ? i - (e.flowLookback - 1) : i;
-    let ref = null;
-    for (let idx = lastIdx; idx >= Math.max(first, look + 1); idx--) {
-        ref = wickCheck(idx);
-        if (ref !== null) break;
-    }
-    if (ref === null) return null;
-
     const atr = calcATR(ks.slice(Math.max(0, i - e.atrPeriod - 20), i + 1), e.atrPeriod);
     if (!atr) return null;
-    return {atr, flows, ref};
+    return {atr, flows, dir, ma: maAt(ks, i, maPeriod)};
 };
 
 /** 初始止损（与引擎 resolveInitialStop 同口径） */
@@ -223,13 +213,11 @@ const runSymbol = async (symbol, cfg) => {
         }
         if (!gate.allowBuy && !gate.allowSell) continue;
 
-        const dir = evalDirection(daily, dayStart, cfg);
-        if (!dir) continue;
+        const hit = detect(bars, i, cfg);
+        if (!hit) continue;
+        const dir = hit.dir;
         if (dir === "buy" && !gate.allowBuy) continue;
         if (dir === "sell" && !gate.allowSell) continue;
-
-        const hit = detect(bars, i, dir, cfg);
-        if (!hit) continue;
 
         const entry = bar.c;
         const stop = resolveStop(dir, entry, bar.l, bar.h, hit.atr, cfg);
@@ -317,24 +305,24 @@ const main = async () => {
             patch: () => {},
         },
         {
-            name: "② 插针改窗口内任一根",
-            patch: (c) => { c.entry.wickMode = "window"; },
-        },
-        {
-            name: "③ 成交量 2→1.5 倍",
+            name: "② 成交量 2→1.5 倍",
             patch: (c) => { c.entry.volumeMultiplier = 1.5; },
         },
         {
-            name: "④ 资金流阈值 1.0→0.8",
+            name: "③ 资金流阈值 1.0→0.8",
             patch: (c) => { c.entry.flowThreshold = 0.8; },
         },
         {
-            name: "⑤ 三者叠加",
-            patch: (c) => { c.entry.wickMode = "window"; c.entry.volumeMultiplier = 1.5; c.entry.flowThreshold = 0.8; },
+            name: "④ MA 200→100",
+            patch: (c) => { c.entry.maPeriod = 100; },
         },
         {
-            name: "⑥ 三者叠加 + 量 1.2",
-            patch: (c) => { c.entry.wickMode = "window"; c.entry.volumeMultiplier = 1.2; c.entry.flowThreshold = 0.8; },
+            name: "⑤ 量 1.5 + 资金流 0.8",
+            patch: (c) => { c.entry.volumeMultiplier = 1.5; c.entry.flowThreshold = 0.8; },
+        },
+        {
+            name: "⑥ 量 1.2 + 资金流 0.8 + MA100",
+            patch: (c) => { c.entry.volumeMultiplier = 1.2; c.entry.flowThreshold = 0.8; c.entry.maPeriod = 100; },
         },
     ];
 

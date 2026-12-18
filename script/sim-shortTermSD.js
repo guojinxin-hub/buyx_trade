@@ -69,12 +69,14 @@ const evalGate = (daily, dayStart) => {
     return {regime: "default", allowBuy: false, allowSell: false};
 };
 
-const evalDirection = (daily, dayStart) => {
-    const closes = daily.filter(d => d.t < dayStart).map(d => d.c);
-    if (closes.length < cfg.coin.maPeriod + 1) return null;
-    const ma = calcMA(closes, cfg.coin.maPeriod);
-    const close = closes[closes.length - 1];
-    return close > ma ? "buy" : (close < ma ? "sell" : null);
+/** 方向：信号K 最高价 < 30M MA → 做多；> MA → 做空 */
+const maAt = (ks, i, period) => (i < period - 1 ? null : calcMA(ks.slice(i - period + 1, i + 1).map(k => k.c), period));
+const directionByMA = (ks, i) => {
+    const ma = maAt(ks, i, cfg.entry.maPeriod);
+    if (ma === null || !Number.isFinite(ks[i].h)) return null;
+    if (ks[i].h < ma) return "buy";
+    if (ks[i].h > ma) return "sell";
+    return null;
 };
 
 /** 资金流指数代理：本根成交额 / 近 20 根成交额均值 */
@@ -86,28 +88,27 @@ const flowIndex = (ks, i) => {
     return avg > 0 ? cur / avg : null;
 };
 
-const detect = (ks, i, direction) => {
-    const look = cfg.entry.wickLookback;
-    if (i < Math.max(look + 2, cfg.entry.atrPeriod + 1)) return null;
+const detect = (ks, i) => {
     const bar = ks[i];
     const prev = ks[i - 1];
-    const flows = [flowIndex(ks, i - 2), flowIndex(ks, i - 1), flowIndex(ks, i)];
+    const maPeriod = Number(cfg.entry.maPeriod) || 200;
+    if (i < Math.max(maPeriod - 1, cfg.entry.atrPeriod + 1, cfg.entry.flowBasePeriod + 1)) return null;
+
+    // 方向：信号K 最高价 vs 30M MA
+    const dir = directionByMA(ks, i);
+    if (!dir) return null;
+
+    // 资金流指数（只看信号K 这一根）
+    const flows = [flowIndex(ks, i)];
     if (flows.some(f => f === null || f <= cfg.entry.flowThreshold)) return null;
+
+    // 成交量
     const volField = cfg.entry.volumeField === "q" ? "q" : "v";
     if (!(bar[volField] > cfg.entry.volumeMultiplier * prev[volField])) return null;
 
-    const window = ks.slice(i - look, i);
     const atr = calcATR(ks.slice(Math.max(0, i - cfg.entry.atrPeriod - 20), i + 1), cfg.entry.atrPeriod);
     if (!atr) return null;
-
-    if (direction === "buy") {
-        const low = Math.min(...window.map(k => k.l));
-        if (!(bar.l < low && bar.c > low)) return null;
-    } else {
-        const high = Math.max(...window.map(k => k.h));
-        if (!(bar.h > high && bar.c < high)) return null;
-    }
-    return {atr};
+    return {atr, dir};
 };
 
 const runSymbol = async (symbol) => {
@@ -155,13 +156,12 @@ const runSymbol = async (symbol) => {
                 gate = evalGate(daily, dayStart);
             }
             if (!gate.allowBuy && !gate.allowSell) continue;
-            const dir = evalDirection(daily, dayStart);
-            if (!dir) continue;
+
+            const hit = detect(bars, i);
+            if (!hit) continue;
+            const dir = hit.dir;
             if (dir === "buy" && !gate.allowBuy) continue;
             if (dir === "sell" && !gate.allowSell) continue;
-
-            const hit = detect(bars, i, dir);
-            if (!hit) continue;
 
             const entry = bar.c;
             const maxDist = cfg.exit.maxStopAtrMultiple * hit.atr;

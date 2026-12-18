@@ -22,16 +22,14 @@ export const DEFAULT_SD_CONFIG = {
     coin: {symbols: ["BTC", "ETH", "SOL"], maPeriod: 20},
     entry: {
         interval: "30m",
-        flowLookback: 3,
-        flowThreshold: 1.0,
-        flowBasePeriod: 20,
+        flowThreshold: 1.0,     // 信号K 资金流指数 > 阈值
+        flowBasePeriod: 20,     // 资金流指数基数：近 20 根 30M 资金流总量均值
         flowSource: "auto",
         flowUrlTemplate: "",
         flowExchangeList: "BINANCE",
-        wickLookback: 10,
-        wickMode: "last",
-        volumeMultiplier: 2,
+        volumeMultiplier: 2,    // 信号K 成交量 > 前一根 × N
         volumeField: "v",
+        maPeriod: 200,          // 信号K 最高价 vs 30M MA200：< MA 做多，> MA 做空
         atrPeriod: 14,
         barsLimit: 200,
         maxSignalAgeBars: 1,
