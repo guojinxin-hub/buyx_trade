@@ -132,7 +132,7 @@ export const gateTrade = async ({ tradeData, userOptions }) => {
                 futureContractData.push(futureContract.body)
                 await new Promise(resolve => setTimeout(resolve, 200)); // 休眠 100ms 避免触发限流
             } catch (e) {
-                //  console.log("获取合约币种出错", e)
+                console.log(`Gate 获取合约 ${tradeItem.symbol}_USDT 失败，该币种将被跳过:`, e?.response?.data?.label || e.message)
             }
         }
         console.log(moment().format("YYYY-MM-DD HH:mm:ss"),userOptions.userId,"币种",futureContractData);
@@ -247,6 +247,10 @@ const createOrder = async (futuresApi, futureContractData, settle, symbol, direc
             if (canTrade) {
                 // 3. 计算下单数量
                 const findFutureContract = futureContractData.find(item => item.name === `${symbol}_USDT`)
+                if (!findFutureContract) {
+                    console.log(`Gate ${symbol} 合约信息缺失，跳过下单（futureContractData 中无 ${symbol}_USDT）`)
+                    return
+                }
 
                 // 限价委托必须带有效委托价；市价单使用标记价计算张数
                 let formattedLimitPrice = null
@@ -262,7 +266,12 @@ const createOrder = async (futuresApi, futureContractData, settle, symbol, direc
                 // 计算逻辑：(下单金额 / (合约乘数 * 价格)) * 杠杆倍数
                 // 注意：这里计算的是张数
                 const size = Math.floor(orderUsdt / (Number(findFutureContract.quantoMultiplier) * Number(priceForSize)) * Number(userOptions.leverage))
-                
+
+                if (size <= 0) {
+                    console.log(`Gate ${symbol} 计算张数为 0，跳过下单（orderUsdt=${orderUsdt}, quantoMultiplier=${findFutureContract.quantoMultiplier}, markPrice=${priceForSize}, leverage=${userOptions.leverage}）`)
+                    return
+                }
+
                 if (size > 0) {
                     // 4. 设置杠杆
                     // 杠杆倍数取用户设置和合约最大杠杆的最小值

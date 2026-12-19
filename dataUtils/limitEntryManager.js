@@ -58,6 +58,18 @@ export const isSameLimitPrice = (a, b) => {
 };
 
 /**
+ * 判断撤单失败是否为"订单已不存在"类错误。
+ * 这类错误说明交易所侧挂单已经没了，本地 pending 记录是孤儿，可安全关闭自愈，
+ * 避免每轮重复踩同一个撤单失败、进而阻断 LS 市价入场。
+ */
+const isOrderAlreadyGone = (error) => {
+    const label = String(error?.response?.data?.label || '');
+    const message = String(error?.response?.data?.message || error?.message || '');
+    if (/ORDER_NOT_FOUND|ORDER_CLOSED|ORDER_CANCELLED|ORDER_FINISHED|INVALID_ORDER_ID/i.test(label)) return true;
+    return /order\s+(not\s+found|not\s+exist)|already\s+(closed|cancelled|finished)/i.test(message);
+};
+
+/**
  * 取交易所挂单对应的币种（统一成无后缀格式）
  */
 const getOrderSymbol = (belong, order) => {
@@ -325,7 +337,7 @@ export const prepareLimitEntryOrders = async (userOption, recommends) => {
  *
  * @param {Object} userOption - 用户交易配置
  * @param {Array<string>} symbols - 需要市价入场的币种
- * @returns {Promise<{cancelled: Array<string>, skipped: Array<string>}>} skipped=不可市价入场（已有持仓/撤单失败）
+ * @returns {Promise<{cancelled: Array<string>, skipped: Array<string>}>} skipped=不可市价入场（已有持仓）
  */
 export const cancelPendingLimitForMarketEntry = async (userOption, symbols) => {
     const result = {cancelled: [], skipped: []};
@@ -349,9 +361,9 @@ export const cancelPendingLimitForMarketEntry = async (userOption, symbols) => {
         const res = await adapter.getOpenOrders();
         ctx = res.ctx;
     } catch (e) {
-        // 取不到交易所挂单：保守处理，不撤单也不放行市价，避免同一币种两条入场单
-        logger.warn(`${userOption.belong} 获取未成交挂单失败，暂不做市价入场:`, e.message);
-        result.skipped.push(...symbols);
+        // 取不到交易所挂单不阻断市价入场：是否真能开仓交给下单侧 gateTrade 重新校验持仓兜底，
+        // 避免取挂单偶发失败把 LS 市价信号永久卡死。
+        logger.warn(`${userOption.belong} 获取未成交挂单失败，放行市价入场（下单侧兜底）:`, e.message);
         return result;
     }
 
@@ -363,8 +375,7 @@ export const cancelPendingLimitForMarketEntry = async (userOption, symbols) => {
             positions.filter(pos => Number(pos.size) !== 0).map(pos => normalizeSymbol(pos.symbol))
         );
     } catch (e) {
-        logger.warn(`${userOption.belong} 获取持仓失败，暂不做市价入场:`, e.message);
-        result.skipped.push(...symbols);
+        logger.warn(`${userOption.belong} 获取持仓失败，放行市价入场（下单侧兜底）:`, e.message);
         return result;
     }
 
@@ -381,8 +392,14 @@ export const cancelPendingLimitForMarketEntry = async (userOption, symbols) => {
             result.cancelled.push(record.symbol);
             logger.info(`${record.symbol}（${userOption.belong}）LS 市价入场前撤销未成交限价挂单 ${record.orderId || ''}`);
         } catch (e) {
-            logger.warn(`${record.symbol}（${userOption.belong}）撤销未成交限价挂单失败，暂不做市价入场:`, e.message);
-            result.skipped.push(record.symbol);
+            if (isOrderAlreadyGone(e)) {
+                // 挂单已不存在：本地 pending 记录是孤儿，关闭自愈，放行市价
+                await TradeRecordModel.updateOne({_id: record._id}, {$set: {status: 'cancelled'}});
+                logger.info(`${record.symbol}（${userOption.belong}）限价挂单已不存在，关闭记录并放行市价入场`);
+                result.cancelled.push(record.symbol);
+            } else {
+                logger.warn(`${record.symbol}（${userOption.belong}）撤销未成交限价挂单失败，放行市价入场（下单侧兜底）:`, e.message);
+            }
         }
     }
 

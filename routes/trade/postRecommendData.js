@@ -191,13 +191,17 @@ export const postRecommendData = async (req, res) => {
                     .filter(item => item.strategy === PRIORITY_STRATEGY && item.entryType !== 'limit')
                     .map(item => item.symbol);
                 if (priorityMarketSymbols.length > 0) {
-                    const {cancelled, skipped} = await cancelPendingLimitForMarketEntry(option, priorityMarketSymbols);
-                    if (cancelled.length > 0) {
-                        console.log(`用户 ${option.userId} LS 市价入场，已撤销同币种未成交限价挂单: ${cancelled.join(', ')}`);
-                    }
-                    if (skipped.length > 0) {
-                        console.log(`用户 ${option.userId} LS 市价入场跳过（已有持仓或撤单失败）: ${skipped.join(', ')}`);
-                        skipped.forEach(symbol => blockedSymbols.add(symbol));
+                    try {
+                        const {cancelled, skipped} = await cancelPendingLimitForMarketEntry(option, priorityMarketSymbols);
+                        if (cancelled.length > 0) {
+                            console.log(`用户 ${option.userId} LS 市价入场，已撤销同币种未成交限价挂单: ${cancelled.join(', ')}`);
+                        }
+                        if (skipped.length > 0) {
+                            console.log(`用户 ${option.userId} LS 市价入场跳过（已有持仓）: ${skipped.join(', ')}`);
+                            skipped.forEach(symbol => blockedSymbols.add(symbol));
+                        }
+                    } catch (e) {
+                        console.warn(`用户 ${option.userId} LS 市价清理未成交限价挂单失败，放行市价入场:`, e.message);
                     }
                 }
 
