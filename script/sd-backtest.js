@@ -74,18 +74,14 @@ const evalGate = (daily, dayStart, cfg) => {
     const ma = calcMA(closes, g.maPeriod);
     const close = closes[closes.length - 1];
     const win = closes.slice(-(g.changeDays + 1));
-    let change;
-    if (g.changeMode === "range") {
-        let hi = 0, lo = 0;
-        win.forEach((c, i) => { if (c > win[hi]) hi = i; if (c < win[lo]) lo = i; });
-        change = hi >= lo ? ((win[hi] - win[lo]) / win[lo]) * 100 : -(((win[hi] - win[lo]) / win[hi]) * 100);
-    } else {
-        change = ((close - win[0]) / win[0]) * 100;
-    }
+    // 与 X 闸门同口径：窗口内最高/最低收盘价差
+    let hi = 0, lo = 0;
+    win.forEach((c, i) => { if (c > win[hi]) hi = i; if (c < win[lo]) lo = i; });
+    const change = hi >= lo ? ((win[hi] - win[lo]) / win[lo]) * 100 : -(((win[hi] - win[lo]) / win[hi]) * 100);
     let down = 0;
     for (let i = closes.length - 1; i > 0; i--) { if (closes[i] < closes[i - 1]) down++; else break; }
     const below = close < ma, above = close > ma, pct = Number(g.changePct);
-    if (below && down >= g.downDays) return {regime: "noShort", allowBuy: true, allowSell: false};
+    if (below && down >= g.downDays) return {regime: "noShort", allowBuy: false, allowSell: false};
     if (above && change > pct) return {regime: "bull", allowBuy: true, allowSell: false};
     if (below && change < -pct) return {regime: "bear", allowBuy: false, allowSell: true};
     if (Math.abs(change) <= pct) return {regime: "range", allowBuy: false, allowSell: false};

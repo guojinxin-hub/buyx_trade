@@ -16,7 +16,6 @@ export const DEFAULT_SD_CONFIG = {
         maPeriod: 50,
         changeDays: 7,
         changePct: 3,
-        changeMode: "close",
         downDays: 7,
     },
     coin: {symbols: ["BTC", "ETH", "SOL"], maPeriod: 20},
