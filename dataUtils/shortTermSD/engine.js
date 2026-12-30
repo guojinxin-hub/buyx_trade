@@ -282,6 +282,64 @@ const managePositions = async ({account, adapter, cfg, state, barTime, openTrade
 };
 
 /**
+ * 对账：交易所已无持仓的本地 open 台账 → 按交易所同步收尾
+ *
+ * 交易所条件单（止损）触发后仓位已经没了，但引擎是按 K 线状态机去平仓的，
+ * 真去平会因为交易所已无持仓而报错 → 本地台账永远停在 open，
+ * 一直占着「单币只持一笔」「总名义上限」的额度，后续信号全被无故拒掉。
+ * 每轮先用交易所实际持仓对一遍：本地 open 但交易所没有该币持仓的，直接收尾为 closed。
+ * 查不到交易所持仓（接口失败）时不对账，避免误平真实持仓。
+ */
+const syncOpenTradesWithExchange = async ({account, adapter, openTrades, cfg, barTime}) => {
+    if (!openTrades.length) return {openTrades, synced: 0};
+    let positions;
+    try {
+        positions = await adapter.getPositions();
+    } catch (e) {
+        log(`${account.name} 查询交易所持仓失败，跳过对账: ${e.message}`);
+        return {openTrades, synced: 0};
+    }
+    const held = new Set((positions || []).map(p => String(p.symbol).toUpperCase()));
+    const feeRate = Number(cfg.risk?.feeRate) || 0.0005;
+    const alive = [];
+    let synced = 0;
+
+    for (const trade of openTrades) {
+        if (held.has(String(trade.symbol).toUpperCase())) {
+            alive.push(trade);
+            continue;
+        }
+        const entry = Number(trade.entryPrice) || 0;
+        const qty = Number(trade.qty) || 0;
+        // 真实成交价只有交易所侧能看到，这里用本地最后同步的止损价估算，
+        // 原因单独标记 exchange_synced（与引擎真实触发的 stop / trailStop 区分，复盘可过滤）
+        const exitPrice = Number(trade.currentStop) || entry;
+        const exitFee = calcFee(exitPrice, qty, feeRate);
+        const gross = (exitPrice - entry) * qty * dirSign(trade.direction);
+        const pnlUsdt = (Number(trade.pnlUsdt) || 0) + gross - exitFee;
+        const feesUsdt = (Number(trade.feesUsdt) || 0) + exitFee;
+        const note = `${moment.utc(Number(barTime)).format("MM-DD HH:mm")} 交易所已无持仓（条件单触发或手动平仓），`
+            + `本地台账同步收尾（估算价 ${exitPrice}，估算盈亏 ${pnlUsdt.toFixed(2)} USDT，不计入连亏统计）`;
+        await ShortTermSDTradeModel.findByIdAndUpdate(trade._id, {
+            $set: {
+                status: "closed",
+                qty: 0,
+                exitTime: new Date(),
+                exitPrice,
+                exitReason: "exchange_synced",
+                pnlUsdt,
+                feesUsdt,
+                lastActionAt: new Date(),
+                logs: [...(trade.logs || []), note].slice(-80),
+            },
+        });
+        synced++;
+        log(`✔ 对账平仓 ${trade.symbol} ${trade.direction} | 交易所已无持仓 | 估算 ${pnlUsdt >= 0 ? "+" : ""}${pnlUsdt.toFixed(2)} USDT`);
+    }
+    return {openTrades: alive, synced};
+};
+
+/**
  * 用实时价格再校准一次止损（入场时价格可能已偏离信号 K 线）
  * 规则与引擎一致：距离上限 maxStopAtrMultiple × ATR
  */
@@ -565,6 +623,8 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
             }
 
             let openTrades = await ShortTermSDTradeModel.find({accountId: account._id, status: "open"});
+            const reconciled = await syncOpenTradesWithExchange({account, adapter, openTrades, cfg, barTime: target});
+            openTrades = reconciled.openTrades;
             const state = await loadOrInitDailyState({account, equity, cfg, openTrades});
 
             const managed = await managePositions({
@@ -584,6 +644,7 @@ export const runSDTick = async ({barTime, cfg: cfgOverride} = {}) => {
                 exchange: account.belong,
                 equity,
                 ...managed,
+                synced: reconciled.synced,
                 entries: signalResult.entries,
                 skipped: signalResult.skipped,
             });

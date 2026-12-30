@@ -40,7 +40,7 @@ const safeTick = async (reason) => {
         const summary = (result.accounts || []).map(a => {
             const sk = skippedText(a.skipped);
             return `${a.account} 权益 ${Number(a.equity || 0).toFixed(2)}`
-                + ` 平仓 ${a.closed || 0} 更新 ${a.updated || 0} 入场 ${(a.entries || []).length}`
+                + ` 平仓 ${a.closed || 0} 对账 ${a.synced || 0} 更新 ${a.updated || 0} 入场 ${(a.entries || []).length}`
                 + `${sk ? ` 跳过[${sk}]` : ""}`
                 + `${a.error ? ` 错误[${a.error}]` : ""}`;
         }).join(" | ");
